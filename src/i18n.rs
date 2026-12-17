@@ -1,5 +1,6 @@
 //! UI translations. The English text is the key; anything missing from a table falls back to English.
 
+#[path = "i18n/pt_br.rs"]
 mod pt_br;
 
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,9 @@ pub fn current() -> Lang {
 }
 
 /// Language of the Windows user locale ("Region → Regional format"); Portuguese locales get pt-BR.
+#[cfg(target_os = "android")]
+pub fn system_lang() -> Lang { if std::env::var("LANG").unwrap_or_default().starts_with("pt") { Lang::PortugueseBr } else { Lang::English } }
+#[cfg(not(target_os = "android"))]
 pub fn system_lang() -> Lang {
     let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
     let n = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut buf) };
@@ -58,7 +62,14 @@ fn table(lang: Lang) -> Option<&'static HashMap<&'static str, &'static str>> {
 
 /// Translate a UI string into the current language.
 pub fn tr(en: &str) -> &str {
-    table(current()).and_then(|t| t.get(en).copied()).unwrap_or(en)
+    let translated=table(current()).and_then(|t| t.get(en).copied()).unwrap_or(en);
+    #[cfg(target_os="android")]
+    if let Some((prefix,rest))=translated.split_once(' ') {
+        if prefix.chars().count()==1 && prefix.chars().next().is_some_and(|c|c as u32>=0x1f000) {
+            return rest.trim_start();
+        }
+    }
+    translated
 }
 
 /// Fill the `{}` / `{:.N}` placeholders of an (already translated) text in order.

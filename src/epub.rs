@@ -505,7 +505,17 @@ fn load_family(regular: &str) -> [Arc<FontVec>; 4] {
     let dir = crate::text::fonts_dir();
     let load = |n: &str| std::fs::read(dir.join(n)).ok().and_then(|d| FontVec::try_from_vec(d).ok()).map(Arc::new);
     let base = load(regular).or_else(|| load("georgia.ttf")).or_else(|| load("arial.ttf")).or_else(|| load("segoeui.ttf"));
+    #[cfg(target_os = "android")]
+    let base = base.or_else(|| load("NotoSerif-Regular.ttf")).or_else(|| load("Roboto-Regular.ttf")).or_else(|| Some(crate::fallback_font()));
     let base = base.expect("no usable font in the Windows fonts folder");
+    #[cfg(target_os="android")]
+    {
+        let stem=regular.strip_suffix("-Regular.ttf").unwrap_or("NotoSerif");
+        let face=|suffix:&str|load(&format!("{stem}-{suffix}.ttf")).unwrap_or_else(||base.clone());
+        [base.clone(),face("Bold"),face("Italic"),face("BoldItalic")]
+    }
+    #[cfg(not(target_os="android"))]
+    {
     let lower = regular.to_ascii_lowercase();
     let (stem, ext) = lower.rsplit_once('.').unwrap_or((&lower, "ttf"));
     let find = |suffixes: &[&str]| suffixes.iter().find_map(|s| load(&format!("{stem}{s}.{ext}")));
@@ -513,6 +523,7 @@ fn load_family(regular: &str) -> [Arc<FontVec>; 4] {
     let italic = find(&["i", "it", "-italic", "italic"]).unwrap_or_else(|| base.clone());
     let bold_italic = find(&["bi", "z", "-bolditalic", "bolditalic"]).unwrap_or_else(|| bold.clone());
     [base, bold, italic, bold_italic]
+    }
 }
 
 /// Scale so that the em square is `em` units tall.

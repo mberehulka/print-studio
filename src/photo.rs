@@ -16,11 +16,14 @@ use std::collections::VecDeque;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+#[cfg(not(target_os = "android"))]
 use windows::core::HSTRING;
+#[cfg(not(target_os = "android"))]
 use windows::Graphics::Imaging::{
     BitmapAlphaMode, BitmapDecoder, BitmapFrame, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
     ColorManagementMode, ExifOrientationMode,
 };
+#[cfg(not(target_os = "android"))]
 use windows::Storage::{FileAccessMode, StorageFile};
 
 /// Extensions opened as pictures. Windows decodes the camera RAW, HEIF and AVIF ones only when the
@@ -411,6 +414,10 @@ fn probe(path: &Path, o: &ImageOptions) -> Result<(Vec<Page>, Info), String> {
         return Ok((vec![page(0, raw, orient, false)], info));
     }
     // Windows codecs: TIFF pages, HEIC, AVIF, RAW…
+    #[cfg(target_os = "android")]
+    return crate::photo::extra_pages(path, known, info, multi);
+    #[cfg(not(target_os = "android"))]
+    {
     let dec = wic_decoder(path).map_err(|e| codec_hint(&ext, &e.message().to_string()))?;
     let count = if multi { dec.FrameCount().map_err(|e| e.message().to_string())?.clamp(1, 2000) } else { 1 };
     let mut pages = Vec::new();
@@ -425,8 +432,10 @@ fn probe(path: &Path, o: &ImageOptions) -> Result<(Vec<Page>, Info), String> {
         }
     }
     Ok((pages, info))
+    }
 }
 
+#[cfg(not(target_os = "android"))]
 fn codec_hint(ext: &str, msg: &str) -> String {
     let store = match ext {
         "heic" | "heif" => "HEIF Image Extensions",
@@ -439,6 +448,7 @@ fn codec_hint(ext: &str, msg: &str) -> String {
 
 // ---------------------------------------------------------------- decoding
 
+#[cfg(not(target_os = "android"))]
 fn wic_decoder(path: &Path) -> windows::core::Result<BitmapDecoder> {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(abs.to_string_lossy().as_ref()))?.get()?;
@@ -447,6 +457,7 @@ fn wic_decoder(path: &Path) -> windows::core::Result<BitmapDecoder> {
 }
 
 /// Decode with Windows, `scale` × full size (only honoured when we do the orienting ourselves).
+#[cfg(not(target_os = "android"))]
 fn wic_decode(p: &Page, scale: f32, color_manage: bool) -> windows::core::Result<RgbaImage> {
     let dec = wic_decoder(&p.path)?;
     let frame = dec.GetFrameAsync(p.frame)?.get()?;
@@ -471,6 +482,9 @@ fn wic_decode(p: &Page, scale: f32, color_manage: bool) -> windows::core::Result
 }
 
 fn decode(p: &Page, scale: f32, color_manage: bool) -> Result<RgbaImage, String> {
+    #[cfg(target_os = "android")]
+    let img = crate::decode_image(&p.path, p.frame, scale, color_manage)?;
+    #[cfg(not(target_os = "android"))]
     let img = match wic_decode(p, scale, color_manage) {
         Ok(img) => img,
         Err(e) => {
@@ -684,6 +698,9 @@ impl Exif {
 }
 
 /// A file time as local "YYYY:MM:DD HH:MM:SS".
+#[cfg(target_os = "android")]
+fn local_time(t: std::time::SystemTime) -> String { chrono::DateTime::<chrono::Local>::from(t).format("%Y:%m:%d %H:%M:%S").to_string() }
+#[cfg(not(target_os = "android"))]
 fn local_time(t: std::time::SystemTime) -> String {
     #[repr(C)]
     #[derive(Default)]
@@ -857,4 +874,14 @@ mod tests {
         assert_eq!(img.get_pixel(0, 0).0[0], 0);
         assert_eq!(img.get_pixel(99, 0).0[0], 255);
     }
+}
+
+#[cfg(target_os = "android")]
+fn extra_pages(path:&Path, known:Option<((u32,u32),Orientation)>, info:Info, multi:bool)->Result<(Vec<Page>,Info),String>{
+    let sizes = crate::photos::sizes(path,multi)?;
+    let pages=sizes.into_iter().enumerate().map(|(i,raw)|Page {
+        path:path.to_owned(),frame:i as u32,raw,orient:known.map(|k|k.1).unwrap_or(Orientation::NoTransforms),
+        wic_orient:false,pixels:None,size_mm:(1.,1.),region:[0.,0.,1.,1.]
+    }).collect();
+    Ok((pages,info))
 }

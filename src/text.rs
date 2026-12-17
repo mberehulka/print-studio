@@ -6,6 +6,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(target_os = "android")]
+pub fn fonts_dir() -> PathBuf { "/system/fonts".into() }
+#[cfg(not(target_os = "android"))]
 pub fn fonts_dir() -> PathBuf {
     let win = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
     PathBuf::from(win).join("Fonts")
@@ -45,6 +48,8 @@ impl FontCache {
                 .map(Arc::new)
         };
         let f = load(name).or_else(|| load("arial.ttf")).or_else(|| load("segoeui.ttf"));
+        #[cfg(target_os = "android")]
+        let f = f.or_else(|| load("Roboto-Regular.ttf")).or_else(|| Some(crate::fallback_font()));
         self.fonts.insert(name.to_string(), f.clone());
         f
     }

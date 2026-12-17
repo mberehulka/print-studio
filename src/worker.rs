@@ -70,13 +70,29 @@ pub struct Renderer {
     bbox: HashMap<usize, [f32; 4]>,
     cache: VecDeque<((usize, [u32; 4], u32, u32), RgbaImage)>,
     use_cache: bool,
+    pub error: Option<String>,
 }
 
 impl Renderer {
     pub fn new(doc: Doc, use_cache: bool) -> Self {
         let sizes_mm = doc.sizes_mm();
         let order = PageSrc::identity(sizes_mm.len());
-        Self { doc, sizes_mm, order, bbox: HashMap::new(), cache: VecDeque::new(), use_cache }
+        Self { doc, sizes_mm, order, bbox: HashMap::new(), cache: VecDeque::new(), use_cache, error:None }
+    }
+    #[cfg(target_os="android")]
+    fn measure(&mut self,i:usize)->Result<(),String>{
+        if let Doc::Pdf(pdf)=&mut self.doc {
+            if i>=self.sizes_mm.len(){return Err("Page out of range".into())}
+            self.sizes_mm[i]=pdf.measure(i)?;
+        }
+        Ok(())
+    }
+    #[cfg(target_os="android")]
+    pub fn prepare(&mut self,sheet:&Sheet)->Result<(),String>{
+        for pl in &sheet.placements{
+            if let Some(&PageSrc::Pdf(i,_))=self.order.get(pl.page){self.measure(i)?;}
+        }
+        Ok(())
     }
     pub fn set_order(&mut self, order: Vec<PageSrc>) {
         self.order = order;
@@ -106,10 +122,13 @@ impl PageRenderer for Renderer {
                 return Some(img.clone());
             }
         }
-        let img = self.doc.render(page, src, w, h).ok()?;
+        let img = match self.doc.render(page,src,w,h){
+            Ok(img)=>img,
+            Err(e)=>{self.error=Some(format!("Page {} — {e}",page+1));return None}
+        };
         if self.use_cache && (w as u64 * h as u64) < 6_000_000 {
             self.cache.push_back((key, img.clone()));
-            while self.cache.len() > 24 {
+            while self.cache.len() > 24 || (cfg!(target_os="android") && self.cache.iter().map(|(_,img)|img.as_raw().len()).sum::<usize>()>24_000_000) {
                 self.cache.pop_front();
             }
         }
@@ -177,6 +196,9 @@ pub enum Req {
 }
 
 pub enum Resp {
+    Failed { gen:Option<u64>, msg:String },
+    #[cfg(target_os="android")]
+    Size(usize,(f32,f32)),
     Opened(DocInfo),
     OpenFailed { need_password: bool, msg: String },
     Thumb { page: usize, img: RgbaImage },
@@ -264,21 +286,38 @@ fn run(rx: Receiver<Req>, tx: Sender<Resp>, ctx: eframe::egui::Context) {
         };
 
         if let Some(Req::Sheet { gen, sheet, sheet_mm, dpi, settings, ctx: sctx }) = last_sheet {
+            #[cfg(target_os="android")]
+            {
+                if let Err(msg)=d.prepare(&sheet){send(Resp::Failed{gen:Some(gen),msg});continue}
+                for p in &sheet.placements{
+                    if let Some(&PageSrc::Pdf(i,_))=d.order.get(p.page){send(Resp::Size(i,d.sizes_mm[i]));}
+                }
+            }
             let img = compose::compose_sheet(&sheet, sheet_mm, dpi, &settings, d, &mut fonts, &sctx);
+            if let Some(msg)=d.error.take(){send(Resp::Failed{gen:Some(gen),msg});continue}
             let coverage = compose::coverage(&img);
             send(Resp::Sheet { gen, img, coverage });
         }
         if let Some(Req::View { page, width }) = last_view {
             if page < d.page_count() {
+                #[cfg(target_os="android")]
+                if let Err(msg)=d.measure(page){send(Resp::Failed{gen:None,msg});continue}
+                #[cfg(target_os="android")]
+                send(Resp::Size(page,d.sizes_mm[page]));
                 let (pw, ph) = d.sizes_mm[page];
                 let h = ((width as f32 * ph / pw) as u32).clamp(1, 16000);
-                if let Ok(img) = d.doc.render(page, WHOLE, width.clamp(1, 16000), h) {
-                    send(Resp::View { page, img });
+                match d.doc.render(page, WHOLE, width.clamp(1, 16000), h) {
+                    Ok(img)=>send(Resp::View { page, img }),
+                    Err(msg)=>send(Resp::Failed{gen:None,msg}),
                 }
             }
         }
         if let Some((page, width)) = thumbs.pop_front() {
             if page < d.page_count() {
+                #[cfg(target_os="android")]
+                if let Err(msg)=d.measure(page){send(Resp::Failed{gen:None,msg});continue}
+                #[cfg(target_os="android")]
+                send(Resp::Size(page,d.sizes_mm[page]));
                 let (pw, ph) = d.sizes_mm[page];
                 let h = ((width as f32 * ph / pw) as u32).clamp(1, 2000);
                 if let Ok(img) = d.doc.render(page, WHOLE, width, h) {

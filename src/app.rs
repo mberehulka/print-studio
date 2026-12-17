@@ -3,6 +3,9 @@
 use crate::compose::{self, StampCtx};
 use crate::doc::{kind_of, DocKind};
 use crate::i18n::{self, tr, Lang};
+#[cfg(target_os = "android")]
+use crate::update;
+#[cfg(not(target_os = "android"))]
 use crate::install;
 use crate::job::{self, JobHandle, JobMsg, Target};
 use crate::layout::{self, Sheet};
@@ -16,6 +19,7 @@ use crate::template::{self, Clock, Vars};
 use crate::text;
 use crate::theme::{self, pal, ACCENT};
 use crate::trf;
+#[cfg(not(target_os = "android"))]
 use crate::update::{self, Updater};
 use crate::worker::{self, PageSrc, Req, Resp, WHOLE};
 use eframe::egui::{
@@ -29,6 +33,7 @@ use std::sync::mpsc::{Receiver, Sender};
 
 const THUMB_W: u32 = 180;
 
+#[cfg(not(target_os = "android"))]
 pub fn run(files: Vec<PathBuf>, quick: bool, prefs: Prefs) -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Print Studio")
@@ -51,9 +56,11 @@ pub fn run(files: Vec<PathBuf>, quick: bool, prefs: Prefs) -> eframe::Result<()>
     )
 }
 
+#[cfg(not(target_os = "android"))]
 const MIN_WINDOW: [f32; 2] = [1100.0, 650.0];
 
 /// The open dialog: documents, or several pictures at once.
+#[cfg(not(target_os = "android"))]
 fn pick_files() -> Option<Vec<PathBuf>> {
     let docs = ["pdf", "cbz", "epub"];
     let all: Vec<&str> = docs.iter().chain(photo::IMAGE_EXT).copied().collect();
@@ -162,24 +169,39 @@ pub struct App {
     toast: Option<(String, bool, f64)>,
     quick: bool,
     quick_started: bool,
+    #[cfg(target_os = "android")]
+    panel: u8,
+    #[cfg(target_os="android")]
+    export_format: crate::output::Format,
+    #[cfg(target_os="android")]
+    export_open: bool,
+    #[cfg(target_os = "android")]
+    editing: Option<egui::Id>,
+    #[cfg(target_os = "android")]
+    insets: [f32;4],
+    #[cfg(not(target_os = "android"))]
     inst: install::Status,
     prefs: Prefs,
     prefs_open: bool,
     prefs_tab: PrefsTab,
     section: Section,
     logo: TextureHandle,
+    #[cfg(not(target_os = "android"))]
     updater: Updater,
     manual: Manual,
+    #[cfg(not(target_os = "android"))]
     hwnd: isize,
     egui_ctx: egui::Context,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>, quick: bool, prefs: Prefs) -> Self {
+    pub(crate) fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>, quick: bool, prefs: Prefs) -> Self {
         setup_style(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, prefs.theme);
         let (tx, rx) = worker::spawn(cc.egui_ctx.clone());
         let mut s = load_last().unwrap_or_default();
+        #[cfg(target_os="android")]
+        if s.font.eq_ignore_ascii_case("arial.ttf") {s.font="Roboto-Regular.ttf".into();}
         if !quick {
             // a fresh session starts from "all pages" but keeps everything else
             s.range_mode = RangeMode::All;
@@ -243,6 +265,17 @@ impl App {
             toast: None,
             quick,
             quick_started: false,
+            #[cfg(target_os = "android")]
+            panel: 0,
+            #[cfg(target_os="android")]
+            export_format:Default::default(),
+            #[cfg(target_os="android")]
+            export_open:false,
+            #[cfg(target_os = "android")]
+            editing: None,
+            #[cfg(target_os = "android")]
+            insets: [0.;4],
+            #[cfg(not(target_os = "android"))]
             inst: install::status(),
             prefs,
             prefs_open: false,
@@ -252,13 +285,20 @@ impl App {
                 let (rgba, w, h) = icon_rgba();
                 cc.egui_ctx.load_texture("logo", ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba), TextureOptions::LINEAR)
             },
+            #[cfg(not(target_os = "android"))]
             updater: Updater::default(),
             manual: Manual::default(),
+            #[cfg(not(target_os = "android"))]
             hwnd: 0,
             egui_ctx: cc.egui_ctx.clone(),
         };
         app.refresh_printers();
+        #[cfg(target_os = "android")]
+        if app.prefs.check_updates {
+            app.check_android_updates(false);
+        }
         // quick print exits right after the job; no point checking then
+        #[cfg(not(target_os = "android"))]
         if !quick && app.prefs.check_updates {
             app.updater.check_in_background(&cc.egui_ctx, app.prefs.auto_update);
         }
@@ -283,6 +323,9 @@ impl App {
     /// (Re)open path together with self.more.
     fn load(&mut self, path: PathBuf) {
         self.path = Some(path.clone());
+        self.src_sizes.clear();
+        self.preview_busy=false;
+        self.preview_gen+=1;
         self.sizes_mm.clear();
         self.order.clear();
         self.history.clear();
@@ -321,6 +364,19 @@ impl App {
     fn poll_worker(&mut self, ctx: &egui::Context) {
         while let Ok(r) = self.rx.try_recv() {
             match r {
+                Resp::Failed{gen,msg}=>{
+                    if gen.is_some_and(|g|g!=self.preview_gen){continue}
+                    if gen.is_some(){self.preview_busy=false;self.preview_tex=None;}
+                    self.notify(msg,true);
+                }
+                #[cfg(target_os="android")]
+                Resp::Size(i,size)=>{
+                    if self.doc_kind==DocKind::Pdf && self.src_sizes.get(i).is_some_and(|s|*s!=size){
+                        self.src_sizes[i]=size;
+                        self.sizes_mm=self.order.iter().map(|p|p.size_mm(&self.src_sizes)).collect();
+                        self.layout_key.clear();
+                    }
+                }
                 Resp::Opened(info) => {
                     self.loading = false;
                     self.need_password = false;
@@ -407,6 +463,7 @@ impl App {
         self.layout_key.clear();
     }
 
+    #[cfg(not(target_os = "android"))]
     fn current_printer(&self) -> Option<&PrinterInfo> {
         self.printers.iter().find(|p| p.name == self.s.printer)
     }
@@ -552,6 +609,9 @@ impl App {
         };
         let export = export_dir.is_some();
         let target = match export_dir {
+            #[cfg(target_os="android")]
+            Some(dir) => Target::Export {dir, sheet_mm:self.sheet_mm, hw:self.hw, format:self.export_format},
+            #[cfg(not(target_os="android"))]
             Some(dir) => Target::PngFolder { dir, sheet_mm: self.sheet_mm, hw: self.hw },
             None => {
                 if self.s.printer.is_empty() || self.devmode.is_empty() {
@@ -584,7 +644,15 @@ impl App {
     fn poll_job(&mut self, ctx: &egui::Context) {
         let Some(j) = self.job.as_mut() else { return };
         let mut finished = None;
-        while let Ok(m) = j.handle.rx.try_recv() {
+        loop {
+            let m=match j.handle.rx.try_recv(){
+                Ok(m)=>m,
+                Err(std::sync::mpsc::TryRecvError::Empty)=>break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected)=>{
+                    finished.get_or_insert_with(||Err("Print worker stopped. Please retry.".into()));
+                    break
+                }
+            };
             match m {
                 JobMsg::Progress { done, total, label } => {
                     j.done = done;
@@ -621,11 +689,18 @@ fn setup_style(ctx: &egui::Context) {
             }
         }
     }
+    #[cfg(target_os = "android")]
+    for name in ["NotoSansSymbols-Regular-Subsetted", "NotoSansSymbols-Regular-Subsetted2"] {
+        if let Ok(data)=std::fs::read(format!("/system/fonts/{name}.ttf")){
+            fonts.font_data.insert(name.into(),egui::FontData::from_owned(data));
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().push(name.into());
+        }
+    }
     ctx.set_fonts(fonts);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = vec2(8.0, 6.0);
         s.spacing.button_padding = vec2(8.0, 4.0);
-        s.spacing.interact_size.y = 22.0;
+        s.spacing.interact_size.y = if cfg!(target_os = "android") { 32.0 } else { 22.0 };
     });
 }
 
@@ -645,7 +720,7 @@ fn mm(ui: &mut Ui, v: &mut f32, max: f32) {
 }
 
 fn section(ui: &mut Ui, icon: &str, title: &str, add: impl FnOnce(&mut Ui)) {
-    ui.label(RichText::new(format!("{icon}  {title}")).strong().size(14.5));
+    ui.label(RichText::new(if cfg!(target_os="android"){title.to_owned()}else{format!("{icon}  {title}")}).strong().size(14.5));
     ui.add_space(4.0);
     add(ui);
     ui.add_space(4.0);
@@ -775,8 +850,18 @@ fn cond_edit(ui: &mut Ui, id: &str, src: &mut String, vars: &Vars) {
 }
 
 impl eframe::App for App {
+    #[cfg(target_os = "android")]
+    fn raw_input_hook(&mut self, ctx:&egui::Context, input:&mut egui::RawInput) {
+        self.mobile_events(ctx,input);
+        if let Some(rect)=input.screen_rect.as_mut(){
+            let [l,t,r,b]=self.insets.map(|v|v/ctx.pixels_per_point());
+            rect.min+=vec2(l,t);
+            rect.max-=vec2(r,b);
+        }
+    }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
 
+        #[cfg(not(target_os = "android"))]
         if self.hwnd == 0 {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(h) = frame.window_handle() {
@@ -785,6 +870,8 @@ impl eframe::App for App {
                 }
             }
         }
+        #[cfg(target_os="android")]
+        let _=frame;
         self.poll_worker(ctx);
         self.poll_job(ctx);
         self.doc_sync(ctx);
@@ -801,6 +888,10 @@ impl eframe::App for App {
         }
 
         self.handle_keys(ctx);
+        #[cfg(target_os = "android")]
+        self.mobile_ui(ctx);
+        #[cfg(not(target_os = "android"))]
+        {
         self.ui_top(ctx);
         self.ui_status(ctx);
         if self.path.is_some() && !self.sizes_mm.is_empty() {
@@ -808,13 +899,16 @@ impl eframe::App for App {
             self.ui_thumbs(ctx);
         }
         self.ui_central(ctx);
+        }
         self.ui_modals(ctx);
         if self.manual.open {
             let vars = self.preview_vars();
             self.manual.show(ctx, &vars);
         }
         self.ui_prefs(ctx);
+        #[cfg(not(target_os = "android"))]
         self.updater.show(ctx, self.path.as_ref());
+        #[cfg(not(target_os = "android"))]
         resize_edges(ctx);
     }
 
@@ -884,6 +978,7 @@ impl App {
 
     // ------------------------------------------------------------ top bar
 
+    #[cfg(not(target_os = "android"))]
     fn ui_top(&mut self, ctx: &egui::Context) {
         let frame = egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin { left: 8.0, ..Default::default() });
         egui::TopBottomPanel::top("top").exact_height(42.0).frame(frame).show(ctx, |ui| {
@@ -938,6 +1033,7 @@ impl App {
 }
 
 /// Minimize, maximize/restore and close, right to left, in place of the Windows title bar.
+#[cfg(not(target_os = "android"))]
 fn window_buttons(ui: &mut Ui, maximized: bool) {
     let ctx = ui.ctx().clone();
     let button = |ui: &mut Ui, icon: &str, hover: Color32| {
@@ -963,9 +1059,11 @@ fn window_buttons(ui: &mut Ui, maximized: bool) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 const CLOSE_RED: Color32 = Color32::from_rgb(196, 43, 28);
 
 /// A window without Windows' frame has no resize border of its own: resize from the outer few points.
+#[cfg(not(target_os = "android"))]
 fn resize_edges(ctx: &egui::Context) {
     use egui::viewport::ResizeDirection as D;
     const EDGE: f32 = 5.0;
@@ -998,6 +1096,7 @@ fn resize_edges(ctx: &egui::Context) {
 }
 
 impl App {
+    #[cfg(not(target_os = "android"))]
     fn ui_status(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status").exact_height(26.0).show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
@@ -1073,6 +1172,12 @@ impl App {
                     }
                 });
             });
+            #[cfg(target_os = "android")]
+            ui.menu_button(format!("{} {}  ⋯", tr("Page"), self.current + 1), |ui| {
+                let (w,h)=self.sizes_mm[self.current];
+                if let Some(o)=page_menu(ui,self.current,self.sizes_mm.len(),w>h) { op=Some(o); }
+            });
+            #[cfg(not(target_os = "android"))]
             hint(ui, tr("drag = move · right-click = edit · ctrl+click = pick"));
             if self.arranged() {
                 ui.label(RichText::new(tr("Pages rearranged — for printing only, the PDF file is not changed.")).small().color(pal().info));
@@ -1451,6 +1556,7 @@ impl App {
         });
     }
 
+    #[cfg(not(target_os = "android"))]
     fn ui_empty(&mut self, ui: &mut Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space(ui.available_height() * 0.28);
@@ -1489,7 +1595,7 @@ impl App {
     fn ui_preview(&mut self, ui: &mut Ui) {
         let n = self.sheets.len();
         egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 2.0)).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(n > 0, |ui| {
                     if ui.button("⏮").clicked() {
                         self.preview_idx = 0;
@@ -1517,7 +1623,9 @@ impl App {
                     // page list only on hover: with many pages per sheet it would push the controls off the toolbar
                     ui.label(RichText::new(side).color(Color32::GRAY)).on_hover_text(trf!("{} · pages {}", side, pages));
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                #[cfg(target_os = "android")]
+                ui.end_row();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(cfg!(target_os = "android")), |ui| {
                     if ui.button(tr("Fit")).clicked() {
                         self.preview_zoom = 1.0;
                     }
@@ -1596,7 +1704,7 @@ impl App {
     fn ui_viewer(&mut self, ui: &mut Ui) {
         let n = self.sizes_mm.len();
         egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 2.0)).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("◀").clicked() && self.current > 0 {
                     self.current -= 1;
                     self.scroll_thumb = true;
@@ -1626,7 +1734,9 @@ impl App {
                 } else {
                     RichText::new(tr("✖ not in selection")).color(Color32::GRAY)
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                #[cfg(target_os = "android")]
+                ui.end_row();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(cfg!(target_os = "android")), |ui| {
                     for (z, l) in [(2.0, "200%"), (1.5, "150%"), (1.0, tr("Fit width")), (0.5, "50%")] {
                         ui.selectable_value(&mut self.view_zoom, z, l);
                     }
@@ -1671,13 +1781,17 @@ impl App {
 
 impl App {
     fn ui_settings(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::right("settings").resizable(true).default_width(440.0).width_range(360.0..=640.0).show(ctx, |ui| {
+        #[cfg(not(target_os = "android"))]
+        let panel = egui::SidePanel::right("settings").resizable(true).default_width(440.0).width_range(360.0..=640.0);
+        #[cfg(target_os = "android")]
+        let panel = egui::CentralPanel::default();
+        panel.show(ctx, |ui| {
             if self.section == Section::Document && self.doc_kind == DocKind::Pdf {
                 self.section = Section::Printer;
             }
             egui::TopBottomPanel::top("tabs").show_inside(ui, |ui| self.ui_tabs(ui));
             egui::TopBottomPanel::bottom("actions").show_inside(ui, |ui| self.ui_actions(ui));
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::new([cfg!(target_os = "android"), true]).auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space(6.0);
                 match self.section {
                     Section::Printer => self.ui_printer(ui),
@@ -1719,9 +1833,12 @@ impl App {
             Some((Section::Presets, "💾", tr("Presets"))),
         ];
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            for (section, icon, name) in tabs.into_iter().flatten() {
-                let b = egui::Button::new(RichText::new(icon).size(18.0)).selected(self.section == section).min_size(egui::vec2(36.0, 30.0));
+        ui.horizontal_wrapped(|ui| {
+            for (section, _icon, name) in tabs.into_iter().flatten() {
+                #[cfg(target_os = "android")]
+                let b = egui::Button::new(name).selected(self.section == section);
+                #[cfg(not(target_os = "android"))]
+                let b = egui::Button::new(RichText::new(_icon).size(18.0)).selected(self.section == section).min_size(egui::vec2(36.0, 30.0));
                 if ui.add(b).on_hover_text(name).clicked() {
                     self.section = section;
                 }
@@ -1732,6 +1849,8 @@ impl App {
 
     fn ui_printer(&mut self, ui: &mut Ui) {
         section(ui, "🖨", tr("Printer"), |ui| {
+            #[cfg(not(target_os = "android"))]
+            {
             let mut chosen = None;
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("printer")
@@ -1777,6 +1896,8 @@ impl App {
                 }
                 hint(ui, &meta.join(" · "));
             }
+            }
+            #[cfg(not(target_os = "android"))]
             if ui.button(tr("⚙  Printer properties (driver dialog)…")).clicked() && !self.s.printer.is_empty() {
                 let mut dm = self.devmode.clone();
                 printer::apply_settings(&mut dm, &self.s, self.landscape, self.caps.as_ref());
@@ -1832,6 +1953,8 @@ impl App {
                     hint(ui, &trf!("auto → {}", if self.landscape { tr("landscape") } else { tr("portrait") }));
                     ui.end_row();
                 }
+                #[cfg(not(target_os = "android"))]
+                {
                 ui.label(tr("Paper source"));
                 let mut bins: Vec<(u16, &str)> = vec![(0, tr("Automatic / driver default"))];
                 bins.extend(caps.bins.iter().map(|(i, n)| (*i, n.as_str())));
@@ -1856,6 +1979,7 @@ impl App {
                 let qref: Vec<(Quality, &str)> = q.iter().map(|(a, b)| (*a, b.as_str())).collect();
                 combo(ui, "quality", &mut self.s.quality, &qref);
                 ui.end_row();
+                }
                 ui.label(tr("Two-sided"));
                 combo(
                     ui,
@@ -1889,6 +2013,8 @@ impl App {
                 let file_name = self.file_name();
                 ui.add(egui::TextEdit::singleline(&mut self.s.job_name).hint_text(file_name).desired_width(220.0));
                 ui.end_row();
+                #[cfg(not(target_os = "android"))]
+                {
                 ui.label(tr("Output"));
                 ui.checkbox(&mut self.s.print_to_file, tr("Print to file (driver output)"));
                 ui.end_row();
@@ -1903,6 +2029,7 @@ impl App {
                         }
                     });
                     ui.end_row();
+                }
                 }
             });
         });
@@ -2374,6 +2501,8 @@ impl App {
                 ui.label(tr("Sharpen"));
                 ui.add(egui::Slider::new(&mut self.s.sharpen, 0.0..=3.0).max_decimals(1).custom_formatter(|v, _| if v == 0.0 { tr("off").into() } else { format!("{v:.1}") }));
                 ui.end_row();
+                #[cfg(not(target_os = "android"))]
+                {
                 ui.label(tr("Spool format"));
                 combo(
                     ui,
@@ -2401,7 +2530,8 @@ impl App {
                 hint(ui, &trf!("≈ {:.0} × {:.0} px, {:.1} MB per side before driver compression",
                     self.sheet_mm.0 / 25.4 * dpi, self.sheet_mm.1 / 25.4 * dpi, px * bpp / 1_048_576.0));
                 ui.end_row();
-                ui.label(tr("PNG export DPI"));
+                }
+                ui.label(if cfg!(target_os="android"){"Export DPI"}else{tr("PNG export DPI")});
                 ui.add(egui::DragValue::new(&mut self.s.export_dpi).range(36..=1200).suffix(" dpi"));
                 ui.end_row();
             });
@@ -2462,6 +2592,9 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut wm.image).hint_text(tr("none – use the text")).desired_width(150.0));
                         if ui.small_button(tr("Browse…")).clicked() {
+                            #[cfg(target_os = "android")]
+                            crate::pick(3);
+                            #[cfg(not(target_os = "android"))]
                             if let Some(p) = rfd::FileDialog::new().add_filter("PNG image", &["png"]).pick_file() {
                                 wm.image = p.display().to_string();
                             }
@@ -2780,11 +2913,15 @@ impl App {
             if ui.add_enabled(can, btn).on_hover_text("Ctrl+P").clicked() {
                 self.start_job(None);
             }
+            #[cfg(target_os="android")]
+            if ui.add_enabled(self.job.is_none() && pages>0,egui::Button::new(mobile_export_label()).min_size(vec2(120.,38.))).clicked(){self.export_open=true;}
+            #[cfg(not(target_os="android"))]
             if ui
                 .add_enabled(self.job.is_none() && pages > 0, egui::Button::new(tr("🖼 Export PNG…")).min_size(vec2(120.0, 38.0)))
                 .on_hover_text(tr("Render the imposed sheets to PNG files"))
                 .clicked()
             {
+                #[cfg(not(target_os = "android"))]
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     self.start_job(Some(dir));
                 }
@@ -2874,6 +3011,7 @@ impl App {
 // ------------------------------------------------------------ app settings window
 
 /// Resize/move the window to the saved preferences right away.
+#[cfg(not(target_os = "android"))]
 fn apply_window(ctx: &egui::Context, p: &Prefs) {
     let size = vec2(p.window_size[0], p.window_size[1]);
     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
@@ -2890,6 +3028,7 @@ fn apply_window(ctx: &egui::Context, p: &Prefs) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 type Toggle = fn() -> Result<String, String>;
 
 pub const AUTHOR: &str = "Muriel Guedes Pucci Berehulka";
@@ -2912,6 +3051,7 @@ enum Section {
 #[derive(Clone, Copy, PartialEq)]
 enum PrefsTab {
     General,
+    #[cfg(not(target_os = "android"))]
     Installation,
     About,
 }
@@ -2923,18 +3063,21 @@ impl App {
         }
         let before = self.prefs.clone();
         let mut open = true;
+        #[cfg(not(target_os = "android"))]
         let mut action: Option<Toggle> = None;
+        #[cfg(not(target_os = "android"))]
         let mut check_updates = false;
         egui::Window::new(tr("Settings"))
             .id(egui::Id::new("app_settings"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(480.0)
+            .default_width(if cfg!(target_os = "android"){360.}else{480.})
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.prefs_tab, PrefsTab::General, RichText::new(tr("General")).size(14.0));
+                    #[cfg(not(target_os = "android"))]
                     ui.selectable_value(&mut self.prefs_tab, PrefsTab::Installation, RichText::new(tr("Installation")).size(14.0));
                     ui.selectable_value(&mut self.prefs_tab, PrefsTab::About, RichText::new(tr("About")).size(14.0));
                 });
@@ -2964,6 +3107,8 @@ impl App {
                         ui.end_row();
                     });
 
+                    #[cfg(not(target_os = "android"))]
+                    {
                     ui.separator();
                     ui.label(RichText::new(tr("Window")).strong());
                     grid(ui, "prefs_window", |ui| {
@@ -3013,7 +3158,9 @@ impl App {
                         ui.end_row();
                     });
                     hint(ui, tr("Used every time the app starts."));
+                    }
                 }
+                #[cfg(not(target_os = "android"))]
                 if self.prefs_tab == PrefsTab::Installation {
                     let st = self.inst;
                     // (title, description, installed, enable label, disable label, enable, disable)
@@ -3090,7 +3237,7 @@ impl App {
                         ui.vertical(|ui| {
                             ui.label(RichText::new("Print Studio").strong().size(20.0));
                             ui.label(trf!("Version {}", update::VERSION));
-                            ui.label(tr("Advanced PDF and comic book printing for Windows."));
+                            ui.label(if cfg!(target_os = "android") { "Android" } else { tr("Advanced PDF and comic book printing for Windows.") });
                         });
                     });
                     ui.add_space(8.0);
@@ -3098,6 +3245,23 @@ impl App {
                     ui.hyperlink_to(format!("🔗 github.com/{}", update::REPO), format!("https://github.com/{}", update::REPO))
                         .on_hover_text(tr("Source code, releases and issues on GitHub"));
                     ui.hyperlink_to(tr("Report a problem"), format!("https://github.com/{}/issues", update::REPO));
+                    #[cfg(target_os = "android")]
+                    {
+                        ui.separator();
+                        ui.label(RichText::new(tr("Updates")).strong());
+                        if ui.button(tr("🔄 Check for updates…")).clicked() {
+                            self.check_android_updates(true);
+                        }
+                        ui.checkbox(&mut self.prefs.check_updates, tr("Check for updates when the app starts"));
+                        let label = if i18n::current() == Lang::PortugueseBr {
+                            "Baixar e instalar automaticamente"
+                        } else {
+                            "Download and install automatically"
+                        };
+                        ui.add_enabled(self.prefs.check_updates, egui::Checkbox::new(&mut self.prefs.auto_update, label));
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.label(RichText::new(tr("Updates")).strong());
@@ -3107,10 +3271,12 @@ impl App {
                     ui.checkbox(&mut self.prefs.check_updates, tr("Check for updates when the app starts"));
                     ui.add_enabled(self.prefs.check_updates, egui::Checkbox::new(&mut self.prefs.auto_update, tr("Download and install updates automatically")))
                         .on_hover_text(tr("The new version is installed in the background; you choose when to restart"));
+                        }
                 }
             });
         self.prefs_open = open;
 
+        #[cfg(not(target_os = "android"))]
         if let Some(f) = action {
             match f() {
                 Ok(m) => self.notify(m, false),
@@ -3118,6 +3284,7 @@ impl App {
             }
             self.inst = install::status();
         }
+        #[cfg(not(target_os = "android"))]
         if check_updates {
             self.updater.check(ctx);
         }
@@ -3590,6 +3757,9 @@ impl App {
 
             ui.horizontal_wrapped(|ui| {
                 if ui.button(tr("➕ Add pictures…")).on_hover_text(tr("Print more pictures together with these")).clicked() {
+                    #[cfg(target_os = "android")]
+                    crate::pick(4);
+                    #[cfg(not(target_os = "android"))]
                     if let Some(p) = rfd::FileDialog::new().add_filter(tr("Pictures"), photo::IMAGE_EXT).pick_files() {
                         self.more.extend(p);
                         if let Some(first) = self.path.clone() {
@@ -3812,3 +3982,6 @@ impl App {
         });
     }
 }
+
+#[cfg(target_os = "android")]
+include!("../mobile/src/ui.rs");

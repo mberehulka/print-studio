@@ -355,6 +355,13 @@ impl Manual {
     }
 
     pub fn show(&mut self, ctx: &egui::Context, vars: &Vars) {
+        #[cfg(target_os="android")]
+        {
+            self.show_phone(ctx,vars);
+            return;
+        }
+        #[cfg(not(target_os="android"))]
+        {
         let mut open = self.open;
         egui::Window::new(tr("❓ Print Studio – Manual"))
             .open(&mut open)
@@ -404,6 +411,30 @@ impl Manual {
                 });
             });
         self.open = open;
+        }
+    }
+
+    #[cfg(target_os="android")]
+    fn show_phone(&mut self,ctx:&egui::Context,vars:&Vars){
+        let mut open=self.open;
+        let size=ctx.screen_rect().size()-egui::vec2(36.,76.);
+        egui::Window::new(tr("❓ Print Studio – Manual")).open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER,[0.,0.]).fixed_size(size).collapsible(false).show(ctx,|ui|{
+            ui.text_edit_singleline(&mut self.search);
+            let q=self.search.trim().to_lowercase();
+            let title=CHAPTERS.get(self.chapter).map(|c|tr(c.title)).unwrap_or(tr("🧪 Playground"));
+            egui::ComboBox::from_id_salt("chapter").selected_text(title).width(size.x-12.).show_ui(ui,|ui|{
+                for (i,c) in CHAPTERS.iter().enumerate(){
+                    if q.is_empty() || chapter_matches(c,&q){ ui.selectable_value(&mut self.chapter,i,tr(c.title)); }
+                }
+                ui.selectable_value(&mut self.chapter,PLAYGROUND,tr("🧪 Playground"));
+            });
+            egui::ScrollArea::both().id_salt(self.chapter).show(ui,|ui|{
+                ui.set_width(size.x-18.);
+                if let Some(c)=CHAPTERS.get(self.chapter){self.ui_chapter(ui,c)}else{self.ui_playground(ui,vars)}
+            });
+        });
+        self.open=open;
     }
 
     fn ui_chapter(&mut self, ui: &mut Ui, c: &Chapter) {

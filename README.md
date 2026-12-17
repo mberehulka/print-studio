@@ -87,6 +87,12 @@ Updates come from GitHub. To get the newest version, go to **⚙ Settings → Ab
 Command line: `print-studio file.pdf`, `print-studio photo1.jpg photo2.jpg` or a folder, `--quick file.pdf` (prints with
 the last settings), `--install`, `--uninstall`.
 
+## Android
+
+[Download Print Studio for Android 0.5.2-mobile.3](https://github.com/mberehulka/print-studio/releases/download/android-50203/Print-Studio-50203.apk) · [Build and usage guide](mobile/README.md)
+
+This test build supports Android 8 or later on ARM64 and x86-64 devices. Export creates a multipage PDF by default, with PNG and JPEG available for individual sheets. Install this APK manually over earlier test builds to enable update checks. Open **Settings → About** to manage automatic updates.
+
 ## Build from source
 
 ```powershell

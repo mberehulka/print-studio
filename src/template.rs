@@ -93,6 +93,13 @@ pub struct Clock {
 }
 
 impl Clock {
+    #[cfg(target_os = "android")]
+    pub fn now() -> Self {
+        use chrono::{Datelike, Timelike};
+        let t = chrono::Local::now();
+        Self { year:t.year() as _, month:t.month() as _, day:t.day() as _, hour:t.hour() as _, minute:t.minute() as _, second:t.second() as _, weekday:t.weekday().num_days_from_sunday() as _ }
+    }
+    #[cfg(not(target_os = "android"))]
     pub fn now() -> Self {
         #[repr(C)]
         #[derive(Default)]

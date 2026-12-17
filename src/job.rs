@@ -1,20 +1,33 @@
 //! Background print / export job.
 
+#[cfg(not(target_os="android"))]
 use crate::compose::{self, StampCtx};
+#[cfg(not(target_os="android"))]
 use crate::layout;
+#[cfg(not(target_os="android"))]
 use crate::doc::Doc;
 use crate::pdf;
+#[cfg(not(target_os="android"))]
 use crate::printer::{self, Caps, PrintDc};
+#[cfg(not(target_os="android"))]
 use crate::settings::{DpiMode, Duplex, Settings};
+#[cfg(not(target_os="android"))]
 use crate::text::FontCache;
+#[cfg(not(target_os="android"))]
 use crate::worker::{PageSrc, Renderer};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
+#[cfg(target_os="android")]
+use crate::{compose::StampCtx,output::run,printer::Caps,settings::Settings,worker::PageSrc};
+
 pub enum Target {
+    #[cfg(target_os="android")]
+    Export { dir: PathBuf, sheet_mm: (f32,f32), hw:[f32;4], format:crate::output::Format },
     Printer { name: String, devmode: Vec<u8>, caps: Option<Caps> },
+#[cfg(not(target_os="android"))]
     PngFolder { dir: PathBuf, sheet_mm: (f32, f32), hw: [f32; 4] },
 }
 
@@ -57,7 +70,8 @@ pub fn spawn(spec: JobSpec, ctx: eframe::egui::Context) -> JobHandle {
                 let _ = tx.send(m);
                 ctx.request_repaint();
             };
-            let r = run(spec, &send, &cont_rx, &c2);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(spec, &send, &cont_rx, &c2)))
+                .unwrap_or_else(|_| Err("Rendering failed. Try a lower DPI or a different document.".into()));
             send(JobMsg::Done(r));
         })
         .expect("spawn job");
@@ -93,6 +107,7 @@ pub fn output_sequence(n_sides: usize, s: &Settings) -> Vec<(Option<usize>, usiz
     out
 }
 
+#[cfg(not(target_os="android"))]
 fn run(spec: JobSpec, send: &dyn Fn(JobMsg), cont: &Receiver<bool>, cancel: &AtomicBool) -> Result<String, String> {
     let s = &spec.settings;
     let doc = Doc::open(&spec.path, &spec.more, spec.password.as_deref(), &s.cbz, &s.epub, &s.image)
@@ -121,6 +136,7 @@ fn run(spec: JobSpec, send: &dyn Fn(JobMsg), cont: &Receiver<bool>, cancel: &Ato
         }
         Target::Printer { name, mut devmode, caps } => {
             printer::apply_settings(&mut devmode, s, spec.landscape, caps.as_ref());
+            #[cfg(not(target_os = "android"))]
             printer::merge_devmode(&name, &mut devmode);
             let mut dc = PrintDc::create(&name, &devmode)?;
             let g = dc.geom;
